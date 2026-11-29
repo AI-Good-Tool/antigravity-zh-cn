@@ -1,4 +1,4 @@
-// Included in the desktop copy's Electron main process with a verified source path.
+// Restore the official resources and signature before launching the updater.
 async function quitAndInstall() {
     if (installingUpdate) return;
     installingUpdate = true;
@@ -12,30 +12,38 @@ async function quitAndInstall() {
         const { response } = await show({
             type: "question",
             title: "用官方版更新",
-            message: "打开 Google 官方版来安装更新？",
-            detail: "请先保存工作。确认后将退出中文副本并打开官方版。完成更新后，再双击「一键切换中文.command」。",
-            buttons: ["打开官方版", "取消"],
+            message: "恢复官方英文版后更新？",
+            detail: "请先保存工作。确认后会退出 Antigravity，在同一个应用里恢复英文，然后重新打开。更新后可再次切换中文。",
+            buttons: ["恢复英文并打开", "取消"],
             defaultId: 1,
             cancelId: 1,
         });
         if (response !== 0) return;
 
-        const { bundle, requirement } = officialUpdateSource;
-        const verify = require("node:util").promisify(child_process_1.execFile);
-        await verify("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=" + requirement, bundle],
-            { timeout: 30000 });
-        electron_1.app.relaunch({ execPath: path.join(bundle, "Contents/MacOS/Antigravity"), args: [] });
+        const { bundle, command, commandHash, script, scriptHash } = officialUpdateSource;
+        if (electron_1.app.getAppPath() !== path.join(bundle, "Contents", "Resources", "app.asar")) {
+            throw new Error("Antigravity installation path changed");
+        }
+        const { readFile } = require("node:fs/promises");
+        const { createHash } = require("node:crypto");
+        for (const [file, expected] of [[command, commandHash], [script, scriptHash]]) {
+            const actual = createHash("sha256").update(await readFile(file)).digest("hex");
+            if (actual !== expected) throw new Error("Language switch script changed");
+        }
+        const execFile = require("node:util").promisify(child_process_1.execFile);
+        await execFile("/usr/bin/open", ["-a", "/System/Applications/Utilities/Terminal.app", command],
+            { timeout: 10000 });
         scheduled = true;
         // The update prompt already confirmed a normal quit. Let the app clean up.
         (0, utils_1.setShowQuitConfirmation)(false);
         electron_1.app.quit();
     } catch (error) {
-        console.error("[Antigravity localization] Could not open the official app:", error.message);
+        console.error("[Antigravity localization] Could not start language restoration:", error.message);
         await show({
             type: "error",
-            title: "无法打开官方版",
-            message: "请检查「应用程序」里的 Google 官方 Antigravity。",
-            detail: "原版移到其他位置后，可以重新运行「一键切换中文.command」来生成副本。",
+            title: "需要手动恢复英文",
+            message: "请退出 Antigravity，再双击脚本包内的「一键恢复英文.command」。",
+            detail: "恢复后，在打开的 Antigravity 里检查更新。",
             buttons: ["好"],
         });
     } finally {

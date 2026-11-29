@@ -1,5 +1,6 @@
-"""Build and open a local Chinese copy, or reopen the Google-signed original."""
+"""Switch the installed macOS Antigravity desktop app between Chinese and English."""
 
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -16,11 +17,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 APP_NAME = "Antigravity.app"
-COPY_NAME = "Antigravity 中文.app"
 PLIST = Path("Contents/Info.plist")
 ARCHIVE = Path("Contents/Resources/app.asar")
+EXECUTABLE = Path("Contents/MacOS/Antigravity")
+CODE_RESOURCES = Path("Contents/_CodeSignature/CodeResources")
 MARKER = Path("Contents/Resources/antigravity-local-zh.json")
+ORIGINAL_FILES = (PLIST, ARCHIVE, EXECUTABLE, CODE_RESOURCES)
 ARCHIVE_KEY = "Resources/app.asar"
+RESTORE_COMMAND = HERE / "一键恢复英文.command"
 GOOGLE_SIGNATURE = (
     'identifier "com.google.antigravity" and anchor apple generic '
     'and certificate leaf[subject.OU] = "EQHXZ8M8AV"'
@@ -131,8 +135,8 @@ class Asar:
 
 
 def patch_updater(updater, original, update_script):
-    # A locally signed copy can check versions, but installation belongs to the
-    # Google-signed original. Keep the existing menu and renderer action IDs.
+    # Check for updates in either language. Restore Google's signature before
+    # handing installation to the official updater.
     edits = (
         ('MenuUpdateStep["CheckForUpdates"] = "Check for Updates";',
          'MenuUpdateStep["CheckForUpdates"] = "检查更新…";'),
@@ -157,7 +161,14 @@ def patch_updater(updater, original, update_script):
             raise ValueError("这一版的 Antigravity 更新方式已变化，请使用英文原版。")
         updater = updater.replace(before, after, 1)
 
-    source = json.dumps({"bundle": str(original), "requirement": GOOGLE_SIGNATURE})
+    script = Path(__file__).resolve()
+    source = json.dumps({
+        "bundle": str(original),
+        "command": str(RESTORE_COMMAND),
+        "commandHash": sha256(RESTORE_COMMAND.read_bytes()),
+        "script": str(script),
+        "scriptHash": sha256(script.read_bytes()),
+    })
     handoff = f"const officialUpdateSource = {source};\n" + update_script.decode().rstrip()
     updater, count = re.subn(
         r"^async function quitAndInstall\(isSilent = false\) \{\n.*?^\}",
@@ -207,10 +218,8 @@ def make_replacements(archive, original, dictionary, runtime, update_script):
 
 
 def snapshot(app):
-    info_data = (app / PLIST).read_bytes()
-    info = plistlib.loads(info_data)
-    archive_data = (app / ARCHIVE).read_bytes()
-    archive = Asar(archive_data)
+    info = plistlib.loads((app / PLIST).read_bytes())
+    archive = Asar((app / ARCHIVE).read_bytes())
     package = json.loads(archive.read("package.json"))
     version = info["CFBundleShortVersionString"]
     integrity = info["ElectronAsarIntegrity"][ARCHIVE_KEY]
@@ -219,53 +228,123 @@ def snapshot(app):
         raise ValueError("版本识别失败。请使用 Antigravity 2.x 桌面版。")
     if integrity["algorithm"] != "SHA256" or integrity["hash"] != sha256(archive.header):
         raise ValueError("原版资源校验失败，请通过 Google 官方安装包修复。")
-    return info, archive, version, sha256(info_data + archive_data)
+    return info, archive, version
 
 
-def copy_spec(app, state_dir):
-    _, _, version, source_hash = snapshot(app)
-    dictionary = (HERE / "zh-CN.json").read_bytes()
-    runtime = (HERE / "i18n-runtime.js").read_bytes()
-    update_script = (HERE / "desktop-update.js").read_bytes()
-    patch_hash = sha256(dictionary + runtime + update_script + Path(__file__).read_bytes())
-    fingerprint = sha256((source_hash + patch_hash).encode() + os.fsencode(app))
-    target = state_dir / f"{version}-{fingerprint[:16]}" / COPY_NAME
-    marker = {"version": version, "source_sha256": source_hash, "patch_sha256": patch_hash}
-    return target, marker, dictionary, runtime, update_script
+def read_marker(app):
+    marker_path = app / MARKER
+    if not marker_path.exists():
+        return {}
+    marker = json.loads(marker_path.read_bytes())
+    if (not isinstance(marker, dict)
+            or not re.fullmatch(r"[a-f0-9]{64}", str(marker.get("original_sha256", "")))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(marker.get("patch_sha256", "")))):
+        raise ValueError("无法读取原位汉化记录。请使用 Google 官方安装包修复。")
+    return marker
 
 
-def build_copy(original, target, marker, dictionary, runtime, update_script):
-    if target.exists() or target.is_symlink():
-        if target.is_symlink() or not (target / MARKER).is_file():
-            raise ValueError(f"中文副本路径已有其他文件：{target}")
-        if json.loads((target / MARKER).read_bytes()) != marker:
-            raise ValueError(f"现有副本的版本记录不匹配：{target}")
-        verify_signature(target)
+def resource_digest(app):
+    return sha256(b"".join((app / name).read_bytes() for name in ORIGINAL_FILES))
+
+
+def copy_original_files(source, target):
+    for name in ORIGINAL_FILES:
+        destination = target / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        run("/bin/cp", "-p", str(source / name), str(destination))
+
+
+def save_original_files(app, backups):
+    digest = resource_digest(app)
+    backup = backups / digest
+    if not backup.exists():
+        backups.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".backup-", dir=backups) as scratch:
+            staged = Path(scratch) / "files"
+            copy_original_files(app, staged)
+            if resource_digest(staged) != digest:
+                raise ValueError("备份校验失败，请再运行一次。")
+            staged.rename(backup)
+    if resource_digest(backup) != digest:
+        raise ValueError("原版文件备份校验失败。请通过 Google 官方安装包修复。")
+    return digest
+
+
+def restore_original_files(app, backups, marker):
+    digest = marker["original_sha256"]
+    backup = backups / digest
+    if not all((backup / name).is_file() for name in ORIGINAL_FILES):
+        raise ValueError("找不到完整的英文原版备份。请通过 Google 官方安装包修复。")
+    if resource_digest(backup) != digest:
+        raise ValueError("原版文件备份校验失败。请通过 Google 官方安装包修复。")
+    copy_original_files(backup, app)
+    (app / MARKER).unlink()
+
+
+def installed_revision(app):
+    return app.stat().st_ino, (app / "Contents").stat().st_ino, resource_digest(app)
+
+
+def exchange_contents(app, staged):
+    # Keep Antigravity.app at the same path and retain its Finder and Dock identity.
+    # macOS renamex_np(RENAME_SWAP) exchanges the verified trees in a single operation.
+    swap = ctypes.CDLL(None, use_errno=True).renamex_np
+    swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    swap.restype = ctypes.c_int
+    if swap(os.fsencode(app / "Contents"), os.fsencode(staged / "Contents"), 2) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(app))
+
+
+def apply_language(app, state_dir, chinese):
+    payload = tuple((HERE / name).read_bytes()
+                    for name in ("zh-CN.json", "i18n-runtime.js", "desktop-update.js")) if chinese else ()
+    patch_hash = (
+        sha256(os.fsencode(HERE) + os.fsencode(app) + Path(__file__).read_bytes()
+               + RESTORE_COMMAND.read_bytes() + b"".join(payload)) if chinese else None
+    )
+    if read_marker(app).get("patch_sha256") == patch_hash:
+        verify_signature(app, official=not chinese)
         return
 
-    print(f"正在从官方 {marker['version']} 版生成本地中文副本……", flush=True)
-    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=target.parent.parent) as scratch:
-        staged = Path(scratch) / COPY_NAME
-        run("/usr/bin/ditto", str(original), str(staged))
+    wait_for_exit()
+    expected = installed_revision(app)
+    backups = state_dir / "桌面版原文件"
+    with tempfile.TemporaryDirectory(prefix=".antigravity-language-", dir=app.parent) as scratch:
+        staged = Path(scratch) / "bundle"
+        run("/bin/cp", "-cRp", str(app), str(staged))
+        marker = read_marker(staged)
+        if marker:
+            restore_original_files(staged, backups, marker)
         verify_signature(staged, official=True)
-        info, archive, _, source_hash = snapshot(staged)
-        if source_hash != marker["source_sha256"]:
-            raise ValueError("复制期间官方应用有更新，请再运行一次。")
-        replacements = make_replacements(archive, original, dictionary, runtime, update_script)
-        data, header_hash = archive.rebuild(replacements)
-        (staged / ARCHIVE).write_bytes(data)
-        info["ElectronAsarIntegrity"][ARCHIVE_KEY]["hash"] = header_hash
-        (staged / PLIST).write_bytes(plistlib.dumps(info))
-        (staged / MARKER).write_text(json.dumps(marker) + "\n", encoding="utf-8")
-        sign_local_copy(staged)
-        verify_signature(staged)
-        snapshot(staged)
-        target.parent.mkdir(mode=0o700, exist_ok=True)
-        staged.rename(target)
+        if chinese:
+            info, archive, version = snapshot(staged)
+            print(f"正在为 Antigravity {version} 替换中文资源……", flush=True)
+            original_hash = save_original_files(staged, backups)
+            data, header_hash = archive.rebuild(make_replacements(archive, app, *payload))
+            (staged / ARCHIVE).write_bytes(data)
+            info["ElectronAsarIntegrity"][ARCHIVE_KEY]["hash"] = header_hash
+            (staged / PLIST).write_bytes(plistlib.dumps(info))
+            marker = {"original_sha256": original_hash, "patch_sha256": patch_hash}
+            (staged / MARKER).write_text(json.dumps(marker) + "\n", encoding="utf-8")
+            sign_local_copy(staged)
+            verify_signature(staged)
+            snapshot(staged)
+        else:
+            print("正在恢复英文资源和 Google 官方签名……", flush=True)
+
+        if installed_revision(app) != expected or running_apps():
+            raise ValueError("准备期间 Antigravity 有更新或重新打开了。请退出后再运行一次。")
+        exchange_contents(app, staged)
+        try:
+            verify_signature(app, official=not chinese)
+        except (Exception, KeyboardInterrupt):
+            exchange_contents(app, staged)
+            raise
 
 
 def running_apps():
-    # Both copies intentionally use Antigravity's existing profile. Only one opens.
+    # Also detect a desktop copy launched by a previous version of the script.
     paths = set()
     prefix = re.compile(r"^\s*(\d+)\s+(.+\.app)/Contents/MacOS/Antigravity\s*$")
     for line in run("/bin/ps", "-Aww", "-o", "uid=,comm=").splitlines():
@@ -275,9 +354,10 @@ def running_apps():
     return paths
 
 
-def wait_for_exit(target):
+def wait_for_exit(target=None):
+    keep = {target} if target else set()
     running = running_apps()
-    if not running - {target}:
+    if not running - keep:
         return target in running
     if not sys.stdin.isatty():
         raise ValueError("请先保存工作，按 ⌘Q 退出正在运行的 Antigravity，再运行脚本。")
@@ -285,7 +365,7 @@ def wait_for_exit(target):
     for _ in range(120):
         time.sleep(0.5)
         running = running_apps()
-        if not running - {target}:
+        if not running - keep:
             return target in running
     raise ValueError("Antigravity 还开着。退出后请再双击一次。")
 
@@ -308,21 +388,11 @@ def switch(mode):
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state_dir / "switch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        original = find_original()
-        verify_signature(original, official=True)
-        if mode == "english":
-            open_app(original, wait_for_exit(original))
-            print("已打开 Google 官方英文版。", flush=True)
-            return
-
-        target, *_ = copy_spec(original, state_dir)
-        wait_for_exit(target)
-        # A staged official update may have finished during the normal quit.
-        verify_signature(original, official=True)
-        target, marker, dictionary, runtime, update_script = copy_spec(original, state_dir)
-        build_copy(original, target, marker, dictionary, runtime, update_script)
-        open_app(target, wait_for_exit(target))
-        print("已打开 Antigravity 中文版。恢复英文时请双击「一键恢复英文」。", flush=True)
+        app = find_original()
+        chinese = mode == "chinese"
+        apply_language(app, state_dir, chinese)
+        open_app(app, wait_for_exit(app))
+        print("已打开 Antigravity " + ("中文版。" if chinese else "官方英文版。"), flush=True)
 
 
 if __name__ == "__main__":
